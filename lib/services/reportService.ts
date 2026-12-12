@@ -15,6 +15,7 @@ import {
   increment,
   runTransaction,
   deleteDoc,
+  writeBatch,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import {
@@ -35,10 +36,9 @@ export interface CreateReportInput {
   imageUrl?: string;
   isAnonymous?: boolean;
   anonymousAlias?: string;
-  authorUid?: string;
+  authorUid: string;
   authorName?: string;
   authorRealName?: string;
-  authorEmail?: string;
   authorAvatar?: string;
   authorRole?: "resident" | "official" | "governor";
   authorVerificationStatus?: string;
@@ -170,6 +170,11 @@ export async function createReport(data: CreateReportInput): Promise<string> {
     );
   }
 
+  const description = data.description.trim();
+  if (!description) {
+    throw new Error("Please describe the concern you are reporting.");
+  }
+
   const reportsCollection = collection(db, "reports");
   const newReportRef = doc(reportsCollection);
   const reportId = newReportRef.id;
@@ -198,7 +203,7 @@ export async function createReport(data: CreateReportInput): Promise<string> {
   const newDocData = {
     id: reportId,
     title: data.title,
-    description: data.description,
+    description,
     category: data.category,
     barangay: data.barangay,
     locationDetail: data.locationDetail || "",
@@ -210,7 +215,6 @@ export async function createReport(data: CreateReportInput): Promise<string> {
     anonymousAlias: data.isAnonymous ? data.anonymousAlias || "Protected Citizen" : null,
     authorUid: data.authorUid || null,
     authorRealName: data.authorRealName || data.authorName || "Paete Resident",
-    authorEmail: data.authorEmail || null,
     authorVerificationStatus: data.authorVerificationStatus || "unverified",
     authorName: data.isAnonymous ? null : (data.authorName || data.authorRealName || "Resident"),
     authorAvatar: data.isAnonymous ? null : (data.authorAvatar || null),
@@ -306,11 +310,11 @@ export function subscribeToReports(
           authorUid: data.authorUid || undefined,
           authorName: data.authorName || undefined,
           authorRealName: data.authorRealName || undefined,
-          authorEmail: data.authorEmail || undefined,
           authorVerificationStatus: data.authorVerificationStatus || undefined,
           authorAvatar: data.authorAvatar || undefined,
           authorRole: data.authorRole || "resident",
           officialNotes: data.officialNotes || undefined,
+          projectId: data.projectId || undefined,
           officialActorName: data.officialActorName || undefined,
           officialActorRole: data.officialActorRole || undefined,
           comments: Array.isArray(data.comments) ? data.comments : [],
@@ -376,11 +380,11 @@ export async function getReportById(reportId: string): Promise<DetailedReport | 
     authorUid: data.authorUid || undefined,
     authorName: data.authorName || undefined,
     authorRealName: data.authorRealName || undefined,
-    authorEmail: data.authorEmail || undefined,
     authorVerificationStatus: data.authorVerificationStatus || undefined,
     authorAvatar: data.authorAvatar || undefined,
     authorRole: data.authorRole || "resident",
     officialNotes: data.officialNotes || undefined,
+    projectId: data.projectId || undefined,
     officialActorName: data.officialActorName || undefined,
     officialActorRole: data.officialActorRole || undefined,
     comments: Array.isArray(data.comments) ? data.comments : [],
@@ -426,11 +430,11 @@ export function subscribeToReportById(
         authorUid: data.authorUid || undefined,
         authorName: data.authorName || undefined,
         authorRealName: data.authorRealName || undefined,
-        authorEmail: data.authorEmail || undefined,
         authorVerificationStatus: data.authorVerificationStatus || undefined,
         authorAvatar: data.authorAvatar || undefined,
         authorRole: data.authorRole || "resident",
         officialNotes: data.officialNotes || undefined,
+        projectId: data.projectId || undefined,
         officialActorName: data.officialActorName || undefined,
         officialActorRole: data.officialActorRole || undefined,
         comments: Array.isArray(data.comments) ? data.comments : [],
@@ -454,7 +458,8 @@ export async function updateReportStatus(
   status: ReportStatus,
   officerNotes?: string,
   officerName?: string,
-  officerRole?: string
+  officerRole?: string,
+  projectId?: string | null
 ): Promise<void> {
   const docRef = doc(db, "reports", reportId);
   const docSnap = await getDoc(docRef);
@@ -464,6 +469,7 @@ export async function updateReportStatus(
     updatedAt: serverTimestamp(),
   };
 
+  if (projectId !== undefined) updatePayload.projectId = projectId;
   if (officerNotes !== undefined) updatePayload.officialNotes = officerNotes;
   if (officerName !== undefined) updatePayload.officialActorName = officerName;
   if (officerRole !== undefined) updatePayload.officialActorRole = officerRole;
@@ -494,7 +500,24 @@ export async function updateReportStatus(
     updatePayload.timeline = [newTimelineItem, ...existingTimeline];
   }
 
-  await updateDoc(docRef, updatePayload);
+  const batch = writeBatch(db);
+  batch.update(docRef, updatePayload);
+  const report = docSnap.data();
+  const recipient = report?.authorUid || report?.userId;
+  if (recipient) {
+    batch.set(doc(collection(db, 'users', recipient, 'notifications')), {
+      kind: 'status',
+      projectId: projectId === undefined ? report?.projectId || null : projectId,
+      reportId,
+      reportTitle: report?.title || '',
+      status,
+      officerNotes: officerNotes || null,
+      actorName: officerName || null,
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
 
   // 1. Trigger background official resolution metric recalculation on status changes
   import("@/lib/services/officialService")
@@ -524,27 +547,7 @@ export async function updateReportStatus(
     })
     .catch(() => {});
 
-  // 3. Dispatch automated push & in-app notification to the resident author
-  if (docSnap.exists()) {
-    const data = docSnap.data();
-    const authorUid = data.authorUid || data.userId;
-    const reportTitle = data.title || "Community Report";
-    if (authorUid) {
-      import("@/lib/services/notificationService")
-        .then(({ dispatchStatusChangeNotification }) => {
-          dispatchStatusChangeNotification(
-            reportId,
-            authorUid,
-            reportTitle,
-            status,
-            officerNotes
-          ).catch((err) =>
-            console.warn("Background notification dispatch notice:", err)
-          );
-        })
-        .catch(() => {});
-    }
-  }
+
 }
 
 /**
@@ -553,7 +556,7 @@ export async function updateReportStatus(
 export async function deleteReport(
   reportId: string,
   options?: {
-    deletedBy?: { name: string; role: string; email?: string };
+    deletedBy?: { name: string; role: string };
     reason?: string;
   }
 ): Promise<void> {
@@ -644,7 +647,6 @@ export async function toggleReportUpvote(
       transaction.delete(upvoteDocRef);
       transaction.update(reportRef, {
         upvotes: newCount,
-        updatedAt: serverTimestamp(),
       });
       return { hasUpvoted: false, newCount };
     } else {
@@ -657,7 +659,6 @@ export async function toggleReportUpvote(
       });
       transaction.update(reportRef, {
         upvotes: newCount,
-        updatedAt: serverTimestamp(),
       });
       return { hasUpvoted: true, newCount };
     }
@@ -745,19 +746,7 @@ export function subscribeToReportComments(
               ? reportData.comments
               : [];
             if (legacyComments.length > 0) {
-              // Migrate legacy comments to subcollection
-              for (const comm of legacyComments) {
-                const newCommRef = doc(commentsCol);
-                await setDoc(newCommRef, {
-                  id: newCommRef.id,
-                  authorName: comm.authorName,
-                  authorAvatar: comm.authorAvatar || null,
-                  authorRole: comm.authorRole || "resident",
-                  content: comm.content,
-                  isOfficial: Boolean(comm.isOfficial),
-                  createdAt: serverTimestamp(),
-                });
-              }
+              callback(legacyComments);
               return;
             }
           }
@@ -795,7 +784,7 @@ export interface AddCommentInput {
   authorAvatar?: string;
   authorRole: "resident" | "official" | "governor";
   isOfficial?: boolean;
-  authorUid?: string;
+  authorUid: string;
 }
 
 /**
@@ -804,7 +793,7 @@ export interface AddCommentInput {
  */
 export async function addReportComment(
   reportId: string,
-  comment: ReportComment | AddCommentInput
+  comment: AddCommentInput
 ): Promise<string> {
   const commentsCol = collection(db, "reports", reportId, "comments");
   const newCommentRef = doc(commentsCol);
@@ -817,6 +806,7 @@ export async function addReportComment(
   const commentPayload = {
     id: newCommentRef.id,
     reportId,
+    authorUid: comment.authorUid,
     authorName: comment.authorName || "Paete Resident",
     authorAvatar: comment.authorAvatar || null,
     authorRole: comment.authorRole || "resident",
@@ -825,7 +815,24 @@ export async function addReportComment(
     createdAt: serverTimestamp(),
   };
 
-  await setDoc(newCommentRef, commentPayload);
+  const reportRef = doc(db, "reports", reportId);
+  const report = (await getDoc(reportRef)).data();
+  const recipient = report?.authorUid || report?.userId;
+  const batch = writeBatch(db);
+  batch.set(newCommentRef, commentPayload);
+  if (recipient) {
+    batch.set(doc(collection(db, 'users', recipient, 'notifications')), {
+      kind: 'comment',
+      projectId: report?.projectId || null,
+      reportId,
+      reportTitle: report?.title || '',
+      officerNotes: commentPayload.content,
+      actorName: commentPayload.authorName,
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+  }
+  await batch.commit();
 
   // Update parent report updatedAt
   try {
