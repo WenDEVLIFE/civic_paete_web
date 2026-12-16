@@ -23,6 +23,14 @@
           }
         },
         {
+          "client_id": "489329827314-po9bqqfi3cg8utgf2ao0edt23hbi609n.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "ph.gov.paete.civic",
+            "certificate_hash": "b9c8bfccd0125c8b187b5a09931243b00a5a7fce"
+          }
+        },
+        {
           "client_id": "489329827314-q8iagfecmav8tepsr4nkuv4ufir41a2r.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
